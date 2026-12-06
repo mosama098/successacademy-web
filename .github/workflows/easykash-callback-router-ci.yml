@@ -1,0 +1,27 @@
+name: EasyKash callback routing verification
+
+on:
+  pull_request:
+    paths:
+      - 'app/api/payments/easykash/callback/route.ts'
+      - 'src/features/payments/server/shared-easykash-callback-router.ts'
+      - 'scripts/run-easykash-router-tests.cjs'
+      - '.github/workflows/easykash-callback-router-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Verify old and TAWWARHA callback isolation
+        run: node scripts/run-easykash-router-tests.cjs
