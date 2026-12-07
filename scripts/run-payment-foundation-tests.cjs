@@ -71,6 +71,8 @@ const { createPayTabsCallbackHandler } = require(path.join(root, "src/features/p
 const { EasyKashProvider } = require(path.join(root, "src/features/payments/server/easykash-provider.ts"));
 const { createEasyKashInitiateHandler } = require(path.join(root, "src/features/payments/server/easykash-initiate-handler.ts"));
 const { createEasyKashCallbackHandler } = require(path.join(root, "src/features/payments/server/easykash-callback-handler.ts"));
+const { handleSharedCallback, handleRelayRegistration, drainRelayOnce, handleRelayDrain, signRelayMessage } =
+  require(path.join(root, "src/features/payments/server/shared-easykash-relay.ts"));
 const { createConfiguredEasyKashProvider } = require(path.join(root, "src/features/payments/server/easykash-factory.ts"));
 const { buildMetaPurchaseEvent, metaPurchaseEventId } = require(path.join(root, "src/features/payments/server/meta-purchase.ts"));
 const { MetaCapiClient, readMetaCapiConfig } = require(path.join(root, "src/features/payments/server/meta-capi.ts"));
@@ -1927,7 +1929,7 @@ test("payment Apps Script requires an explicit spreadsheet ID and includes the p
   const script = createPaymentScriptHarness();
   const { paymentSheetColumns } = require(path.join(root, "src/features/payments/server/sheets-schema.ts"));
   const scriptHeaders = JSON.parse(JSON.stringify(script.headers));
-  assert.deepEqual(Object.fromEntries(Object.entries(scriptHeaders).filter(([name]) => name !== "Meta Purchase Outbox")), paymentSheetColumns);
+  assert.deepEqual(Object.fromEntries(Object.entries(scriptHeaders).filter(([name]) => name !== "Meta Purchase Outbox" && name !== "EasyKash Relay")), paymentSheetColumns);
   assert.deepEqual(scriptHeaders["Meta Purchase Outbox"], [
     "Event_ID", "Booking_ID", "Occurred_At", "Status", "Attempt_Count", "Next_Attempt_At",
     "Lease_ID", "Lease_Until", "Delivered_At", "Last_Result", "Updated_At",
@@ -3746,6 +3748,101 @@ test("installment checkout uses EasyKash hosted methods without local option IDs
   }
   assert.doesNotMatch(env, /^EASYKASH_INSTALLMENT_PAYMENT_OPTIONS=/m);
   assert.doesNotMatch(env, /^EASYKASH_(?:API_KEY|HMAC_SECRET)=.+$/m);
+});
+
+test("shared callback leaves historical Success Academy references on the existing handler", async () => {
+  const secret="merchant-secret-at-least-16", reference=`${crypto.randomUUID()}-${"a".repeat(16)}`;
+  const payload={ProductCode:"SA-PRODUCT",Amount:"100",ProductType:"DirectPay",PaymentMethod:"Card",status:"PAID",
+    easykashRef:"SA-REF",customerReference:reference};
+  let legacyCalls=0,lookups=0;
+  const legacy=async()=>{legacyCalls++;return Response.json({legacy:true});};
+  const store={find:async()=>{lookups++;return false;}};
+  const request=easyKashCallbackRequest(payload,secret);
+  const result=await handleSharedCallback(request,{legacy,store,merchantSecret:secret,deliverySecret:"d".repeat(48)});
+  assert.equal(result.status,200);assert.equal((await result.json()).legacy,true);
+  assert.equal(legacyCalls,1);assert.equal(lookups,0);
+  const invalid=easyKashCallbackRequest({...payload,customerReference:crypto.randomUUID()},secret,"0".repeat(128));
+  assert.equal((await handleSharedCallback(invalid,{legacy,store,merchantSecret:secret,deliverySecret:"d".repeat(48)})).status,200);
+  assert.equal(lookups,0);
+  const unknown=easyKashCallbackRequest({...payload,customerReference:crypto.randomUUID()},secret);
+  assert.equal((await handleSharedCallback(unknown,{legacy,store,merchantSecret:secret,deliverySecret:"d".repeat(48)})).status,200);
+  assert.equal(lookups,1,'a signed UUID with no exact registry entry stays on the legacy handler');
+});
+
+test("Apps Script registers exact TAWWARHA references, persists callbacks and retries leases", () => {
+  const script=createPaymentScriptHarness(),reference=crypto.randomUUID(),emailHash="a".repeat(64);
+  const registration={customerReference:reference,kind:"course",amountEgp:150,emailHash,nonce:crypto.randomUUID()};
+  assert.equal(script.request("register_easykash_relay",registration).success,true);
+  assert.equal(script.request("register_easykash_relay",registration).data.duplicate,true);
+  assert.equal(script.request("register_easykash_relay",{...registration,amountEgp:151}).success,false,
+    'a reference cannot be reassigned to a different payment');
+  assert.equal(script.request("find_easykash_relay",{customerReference:reference}).data.registered,true);
+  assert.equal(script.request("find_easykash_relay",{customerReference:crypto.randomUUID()}).data.registered,false);
+  const callbackJson=JSON.stringify({customerReference:reference,easykashRef:"TW-REF",Amount:"150",status:"PAID"});
+  assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,callbackJson,gatewayReference:"TW-REF"}).data.queued,true);
+  assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,callbackJson,gatewayReference:"TW-REF"}).data.duplicate,true);
+  assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,
+    callbackJson:JSON.stringify({...JSON.parse(callbackJson),BuyerEmail:"changed-unsigned@example.test"}),
+    gatewayReference:"TW-REF"}).data.duplicate,true);
+  assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,callbackJson,gatewayReference:"OTHER"}).success,false);
+  assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,
+    callbackJson:JSON.stringify({...JSON.parse(callbackJson),Amount:"151"}),gatewayReference:"TW-REF"}).success,false);
+  const first=script.request("claim_easykash_relay",{customerReference:reference}).data.job;
+  assert.equal(first.customerReference,reference);
+  assert.equal(script.request("claim_easykash_relay",{customerReference:reference}).data.job,null);
+  assert.equal(script.request("complete_easykash_relay",{customerReference:reference,leaseId:"wrong",delivered:true}).success,false);
+  assert.equal(script.request("complete_easykash_relay",{customerReference:reference,leaseId:first.leaseId,delivered:false}).success,true);
+  script.advanceTime(60_001);
+  const retry=script.request("claim_easykash_relay",{}).data.job;
+  assert.equal(retry.customerReference,reference);
+  assert.equal(script.request("complete_easykash_relay",{customerReference:reference,leaseId:retry.leaseId,delivered:true}).success,true);
+  assert.equal(script.request("claim_easykash_relay",{}).data.job,null);
+  assert.equal(script.sheets.get("EasyKash Relay").rows.length,2);
+});
+
+test("shared callback durably queues during TAWWARHA outage and a signed retry delivers once", async () => {
+  const secret="merchant-secret-at-least-16",deliverySecret="d".repeat(48),reference=crypto.randomUUID();
+  const payload={ProductCode:"TW-PRODUCT",Amount:"150",ProductType:"DirectPay",PaymentMethod:"Card",status:"PAID",
+    easykashRef:"TW-REF",customerReference:reference};
+  const state={raw:null,leased:false,delivered:false,completions:[]};
+  const store={
+    find:async id=>id===reference,
+    enqueue:async (_id,raw)=>{state.raw=raw;},
+    claim:async()=>state.raw&&!state.leased&&!state.delivered?(state.leased=true,{customerReference:reference,callbackJson:state.raw,leaseId:crypto.randomUUID()}):null,
+    complete:async (_id,_lease,delivered)=>{state.leased=false;state.delivered=delivered;state.completions.push(delivered);},
+  };
+  const legacy=async()=>{throw new Error("wrong_destination");};
+  const queued=await handleSharedCallback(easyKashCallbackRequest(payload,secret),{legacy,store,merchantSecret:secret,
+    deliverySecret,fetchImpl:async()=>{throw new Error("network_outage");}});
+  assert.equal(queued.status,200);assert.equal((await queued.json()).queued,true);
+  assert.deepEqual(state.completions,[false]);
+  let deliveries=0;
+  assert.equal(await drainRelayOnce(store,deliverySecret,async(url,options)=>{
+    deliveries++;assert.equal(url,"https://tawwarha.successacademy.training/api/easykash/relay");
+    const sent=JSON.parse(options.body);assert.equal(sent.customerReference,reference);
+    const signature=signRelayMessage(options.body,options.headers["X-Tawwarha-Relay-Timestamp"],
+      options.headers["X-Tawwarha-Relay-Nonce"],deliverySecret);
+    assert.equal(options.headers["X-Tawwarha-Relay-Signature"],signature);
+    return Response.json({received:true});
+  }),true);
+  assert.equal(deliveries,1);assert.equal(state.delivered,true);
+  assert.equal(await drainRelayOnce(store,deliverySecret,async()=>{throw new Error("duplicate");}),false);
+});
+
+test("relay registration and drain require independent authentication and reject old signatures", async () => {
+  const registerSecret="r".repeat(48),deliverySecret="d".repeat(48),drainSecret="z".repeat(48),reference=crypto.randomUUID();
+  const body=JSON.stringify({customerReference:reference,kind:"shipping",amountEgp:150,emailHash:"a".repeat(64)});
+  const timestamp=String(Date.now()),nonce=crypto.randomUUID();
+  const request=(signature,time=timestamp)=>new Request("https://academy.example/api/payments/easykash/relay/register",{
+    method:"POST",headers:{"X-Tawwarha-Relay-Timestamp":time,"X-Tawwarha-Relay-Nonce":nonce,
+      "X-Tawwarha-Relay-Signature":signature},body});
+  const records=[];const store={register:async record=>records.push(record),claim:async()=>null};
+  assert.equal((await handleRelayRegistration(request("0".repeat(64)),store,registerSecret)).status,401);
+  assert.equal((await handleRelayRegistration(request(signRelayMessage(body,timestamp,nonce,registerSecret),String(Date.now()-3600000)),store,registerSecret)).status,401);
+  assert.equal((await handleRelayRegistration(request(signRelayMessage(body,timestamp,nonce,registerSecret)),store,registerSecret)).status,201);
+  assert.equal(records.length,1);
+  assert.equal((await handleRelayDrain(new Request("https://academy.example/",{method:"POST"}),store,deliverySecret,drainSecret)).status,401);
+  assert.equal((await handleRelayDrain(new Request("https://academy.example/",{method:"POST",headers:{"X-Success-Academy-Relay-Drain-Secret":drainSecret}}),store,deliverySecret,drainSecret)).status,200);
 });
 
 (async () => {
