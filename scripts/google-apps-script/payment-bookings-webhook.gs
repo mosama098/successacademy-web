@@ -28,6 +28,10 @@ const PAYMENT_HEADERS = Object.freeze({
     "Status", "Gateway_Reference", "Callback_JSON", "Attempt_Count", "Next_Attempt_At",
     "Lease_ID", "Lease_Until", "Created_At", "Updated_At",
   ],
+  "EasyKash Relay Events": [
+    "Event_ID", "Customer_Reference", "Gateway_Reference", "Status", "Amount_EGP",
+    "Callback_JSON", "Disposition", "Created_At",
+  ],
 });
 
 function doPost(event) {
@@ -1039,24 +1043,26 @@ function setupEasyKashRelaySheet() {
   const spreadsheetId = PropertiesService.getScriptProperties().getProperty("PAYMENTS_SPREADSHEET_ID") || "";
   if (!spreadsheetId) throw new Error("missing_spreadsheet_id");
   const spreadsheet = SpreadsheetApp.openById(spreadsheetId);
-  const name = "EasyKash Relay", headers = PAYMENT_HEADERS[name];
-  let sheet = spreadsheet.getSheetByName(name);
-  if (!sheet) {
-    sheet = spreadsheet.insertSheet(name);
-    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-    sheet.setFrozenRows(1);
-  } else if (sheet.getRange(1, 1, 1, headers.length).getDisplayValues()[0].join("\u001f") !== headers.join("\u001f")) {
-    throw new Error("invalid_sheet_schema");
-  }
-  const description = "EasyKash Relay: system-owned data";
-  const protection = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET)
-    .filter(function (item) { return item.getDescription() === description; })[0]
-    || sheet.protect().setDescription(description);
-  protection.setWarningOnly(false);
-  protection.addEditor(Session.getEffectiveUser());
-  protection.removeEditors(protection.getEditors());
-  if (protection.canDomainEdit()) protection.setDomainEdit(false);
-  protection.setUnprotectedRanges([]);
+  ["EasyKash Relay", "EasyKash Relay Events"].forEach(function (name) {
+    const headers = PAYMENT_HEADERS[name];
+    let sheet = spreadsheet.getSheetByName(name);
+    if (!sheet) {
+      sheet = spreadsheet.insertSheet(name);
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      sheet.setFrozenRows(1);
+    } else if (sheet.getRange(1, 1, 1, headers.length).getDisplayValues()[0].join("\u001f") !== headers.join("\u001f")) {
+      throw new Error("invalid_sheet_schema");
+    }
+    const description = name + ": system-owned data";
+    const protection = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET)
+      .filter(function (item) { return item.getDescription() === description; })[0]
+      || sheet.protect().setDescription(description);
+    protection.setWarningOnly(false);
+    protection.addEditor(Session.getEffectiveUser());
+    protection.removeEditors(protection.getEditors());
+    if (protection.canDomainEdit()) protection.setDomainEdit(false);
+    protection.setUnprotectedRanges([]);
+  });
   SpreadsheetApp.flush();
 }
 
@@ -1124,27 +1130,48 @@ function enqueueEasyKashRelay_(payload, trace) {
   if (!callbackJson || callbackJson.length > 40000 || !gatewayReference || gatewayReference.length > 256) throw new Error("invalid_relay_callback");
   let callback;
   try { callback = JSON.parse(callbackJson); } catch { throw new Error("invalid_relay_callback"); }
+  const status = String(callback && callback.status || "").toUpperCase();
   if (!callback || callback.customerReference !== reference || String(callback.easykashRef) !== gatewayReference
-    || ["PAID", "FAILED"].indexOf(String(callback.status).toUpperCase()) < 0) throw new Error("invalid_relay_callback");
+    || !/^[A-Z_]{2,24}$/.test(status) || !Number.isFinite(Number(callback.Amount))) throw new Error("invalid_relay_callback");
   return withPaymentLock_(function () {
     const sheet = paymentSheet_("EasyKash Relay", trace), existing = relayRow_(sheet, reference);
     if (!existing) throw new Error("relay_reference_unknown");
-    const row = existing.value;
-    if (row.Callback_JSON) {
+    const row = existing.value, amount = Number(callback.Amount), now = new Date().toISOString();
+    let disposition;
+    if (row.Status === "review_required") {
+      disposition = "review_required";
+    } else if (row.Callback_JSON) {
       const first = JSON.parse(String(row.Callback_JSON));
-      // EasyKash may redeliver the same authenticated event with different
-      // unsigned fields or JSON formatting. Preserve the first durable copy.
-      if (row.Gateway_Reference !== gatewayReference ||
-        String(first.status).toUpperCase() !== String(callback.status).toUpperCase() ||
-        Number(first.Amount) !== Number(callback.Amount)) throw new Error("relay_callback_conflict");
-      return { success: true, data: { queued: true, duplicate: true } };
+      disposition = row.Gateway_Reference === gatewayReference &&
+        String(first.status).toUpperCase() === status && Number(first.Amount) === amount &&
+        ["ProductCode", "ProductType", "PaymentMethod"].every(function (field) {
+          return String(first[field]) === String(callback[field]);
+        }) &&
+        amount === Number(row.Amount_EGP) ? "duplicate" : "review_required";
+    } else if (amount !== Number(row.Amount_EGP) || ["PAID", "FAILED", "NEW", "PENDING", "PROCESSING", "DELIVERED"].indexOf(status) < 0) {
+      disposition = "review_required";
+    } else if (["PAID", "FAILED"].indexOf(status) >= 0) {
+      disposition = "queued";
+    } else {
+      disposition = "observed_pending";
     }
-    if (Number(callback.Amount) !== Number(row.Amount_EGP)) throw new Error("relay_amount_mismatch");
-    const now = new Date().toISOString();
-    row.Status = "pending"; row.Gateway_Reference = gatewayReference; row.Callback_JSON = callbackJson;
-    row.Next_Attempt_At = now; row.Updated_At = now;
-    writeRelayRow_(sheet, existing.number, row);
-    return { success: true, data: { queued: true } };
+    // Save every authenticated event, including contradictory outcomes, before
+    // acknowledging it. The first settlement candidate remains immutable.
+    appendRow_(paymentSheet_("EasyKash Relay Events", trace), "EasyKash Relay Events", {
+      Event_ID: Utilities.getUuid(), Customer_Reference: reference, Gateway_Reference: gatewayReference,
+      Status: status, Amount_EGP: amount, Callback_JSON: callbackJson, Disposition: disposition, Created_At: now,
+    });
+    SpreadsheetApp.flush();
+    if (disposition === "queued") {
+      row.Status = "pending"; row.Gateway_Reference = gatewayReference; row.Callback_JSON = callbackJson;
+      row.Next_Attempt_At = now; row.Updated_At = now;
+      writeRelayRow_(sheet, existing.number, row);
+    } else if (disposition === "review_required") {
+      row.Status = "review_required"; row.Next_Attempt_At = ""; row.Updated_At = now;
+      writeRelayRow_(sheet, existing.number, row);
+    }
+    return { success: true, data: { queued: disposition === "queued", duplicate: disposition === "duplicate",
+      reviewRequired: disposition === "review_required", observedPending: disposition === "observed_pending" } };
   }, trace);
 }
 
@@ -1191,7 +1218,8 @@ function paymentSheet_(name, trace) {
     return SpreadsheetApp.openById(spreadsheetId);
   });
   const sheetStage = { Bookings: "bookings_sheet_resolve", "Promo Codes": "promo_codes_sheet_resolve", "Promo Usage": "promo_usage_sheet_resolve",
-    "Meta Purchase Outbox": "meta_purchase_outbox_sheet_resolve", "EasyKash Relay": "easykash_relay_sheet_resolve" }[name];
+    "Meta Purchase Outbox": "meta_purchase_outbox_sheet_resolve", "EasyKash Relay": "easykash_relay_sheet_resolve",
+    "EasyKash Relay Events": "easykash_relay_events_sheet_resolve" }[name];
   const sheet = paymentStage_(trace, sheetStage, "payment_sheet_resolve_failed", function () {
     const resolved = spreadsheet.getSheetByName(name);
     if (!resolved) throw new Error("missing_sheet");

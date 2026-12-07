@@ -8,10 +8,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 
 export type RelayRegistration = { customerReference: string; kind: "course" | "shipping"; amountEgp: number; emailHash: string };
 export type RelayJob = { customerReference: string; callbackJson: string; leaseId: string };
+export type RelayEnqueueResult = { queued: boolean; duplicate: boolean; reviewRequired: boolean; observedPending: boolean };
 export interface RelayStore {
   register(record: RelayRegistration & { nonce: string }): Promise<void>;
   find(reference: string): Promise<boolean>;
-  enqueue(reference: string, callbackJson: string, gatewayReference: string): Promise<void>;
+  enqueue(reference: string, callbackJson: string, gatewayReference: string): Promise<RelayEnqueueResult>;
   claim(reference?: string): Promise<RelayJob | null>;
   complete(reference: string, leaseId: string, delivered: boolean): Promise<void>;
 }
@@ -67,12 +68,13 @@ export async function handleSharedCallback(request: Request, options: {
   if (!UUID.test(verified.reference)) return replayLegacy(request,rawBody,options.legacy);
   try {
     if (!await options.store.find(verified.reference)) return replayLegacy(request,rawBody,options.legacy);
-    if (!["PAID","FAILED"].includes(verified.status)) return json({ok:true,pending:true});
-    await options.store.enqueue(verified.reference,rawBody,verified.gatewayReference);
+    const result=await options.store.enqueue(verified.reference,rawBody,verified.gatewayReference);
     // The spreadsheet commit is the acknowledgement boundary. Delivery can fail
     // without losing this authenticated callback; a drain retries it later.
+    if (result.reviewRequired) return json({ok:true,reviewRequired:true});
+    if (result.observedPending) return json({ok:true,pending:true});
     try { await drainRelayOnce(options.store,options.deliverySecret,options.fetchImpl,verified.reference); } catch {}
-    return json({ok:true,queued:true});
+    return json({ok:true,queued:true,duplicate:result.duplicate});
   } catch {
     return json({ok:false,error:"relay_storage_unavailable"},503);
   }
@@ -151,7 +153,11 @@ export class GoogleSheetsRelayStore implements RelayStore {
   async register(record: RelayRegistration & {nonce:string}) { await this.execute("register_easykash_relay",record); }
   async find(reference: string) { return (await this.execute("find_easykash_relay",{customerReference:reference})).registered===true; }
   async enqueue(reference: string, callbackJson: string, gatewayReference: string) {
-    await this.execute("enqueue_easykash_relay",{customerReference:reference,callbackJson,gatewayReference});
+    const result=await this.execute("enqueue_easykash_relay",{customerReference:reference,callbackJson,gatewayReference});
+    if (typeof result.queued!=="boolean" || typeof result.duplicate!=="boolean" ||
+        typeof result.reviewRequired!=="boolean" || typeof result.observedPending!=="boolean")
+      throw new Error("relay_storage_invalid");
+    return result as RelayEnqueueResult;
   }
   async claim(reference?: string) {
     const result=await this.execute("claim_easykash_relay",{customerReference:reference||null});

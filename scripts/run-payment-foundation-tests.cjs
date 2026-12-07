@@ -1656,6 +1656,7 @@ function createPaymentScriptHarness(options = {}) {
     toasts,
     protections,
     setup: () => sandbox.setupPaymentAdminReview(),
+    setupRelay: () => sandbox.setupEasyKashRelaySheet(),
     edit: (row, value, options = {}) => {
       const sheet = sheets.get(options.sheet ?? "Bookings");
       const column = options.column ?? headers.Bookings.indexOf("Payment_Verification") + 1;
@@ -1929,7 +1930,8 @@ test("payment Apps Script requires an explicit spreadsheet ID and includes the p
   const script = createPaymentScriptHarness();
   const { paymentSheetColumns } = require(path.join(root, "src/features/payments/server/sheets-schema.ts"));
   const scriptHeaders = JSON.parse(JSON.stringify(script.headers));
-  assert.deepEqual(Object.fromEntries(Object.entries(scriptHeaders).filter(([name]) => name !== "Meta Purchase Outbox" && name !== "EasyKash Relay")), paymentSheetColumns);
+  assert.deepEqual(Object.fromEntries(Object.entries(scriptHeaders).filter(([name]) =>
+    !["Meta Purchase Outbox", "EasyKash Relay", "EasyKash Relay Events"].includes(name))), paymentSheetColumns);
   assert.deepEqual(scriptHeaders["Meta Purchase Outbox"], [
     "Event_ID", "Booking_ID", "Occurred_At", "Status", "Attempt_Count", "Next_Attempt_At",
     "Lease_ID", "Lease_Until", "Delivered_At", "Last_Result", "Updated_At",
@@ -3784,20 +3786,64 @@ test("Apps Script registers exact TAWWARHA references, persists callbacks and re
   assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,
     callbackJson:JSON.stringify({...JSON.parse(callbackJson),BuyerEmail:"changed-unsigned@example.test"}),
     gatewayReference:"TW-REF"}).data.duplicate,true);
-  assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,callbackJson,gatewayReference:"OTHER"}).success,false);
   assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,
-    callbackJson:JSON.stringify({...JSON.parse(callbackJson),Amount:"151"}),gatewayReference:"TW-REF"}).success,false);
-  const first=script.request("claim_easykash_relay",{customerReference:reference}).data.job;
-  assert.equal(first.customerReference,reference);
-  assert.equal(script.request("claim_easykash_relay",{customerReference:reference}).data.job,null);
-  assert.equal(script.request("complete_easykash_relay",{customerReference:reference,leaseId:"wrong",delivered:true}).success,false);
-  assert.equal(script.request("complete_easykash_relay",{customerReference:reference,leaseId:first.leaseId,delivered:false}).success,true);
+    callbackJson:JSON.stringify({...JSON.parse(callbackJson),easykashRef:"OTHER"}),gatewayReference:"OTHER"}).data.reviewRequired,true);
+  assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,
+    callbackJson:JSON.stringify({...JSON.parse(callbackJson),Amount:"151"}),gatewayReference:"TW-REF"}).data.reviewRequired,true);
+  assert.equal(script.sheets.get("EasyKash Relay Events").rows.length,6,'all signed events retain audit rows');
+  assert.equal(script.sheets.get("EasyKash Relay").rows[1][5],"review_required");
+  assert.equal(script.request("claim_easykash_relay",{customerReference:reference}).data.job,null,
+    'a conflicting reference cannot auto-deliver');
+  const retryReference=crypto.randomUUID();
+  assert.equal(script.request("register_easykash_relay",{...registration,customerReference:retryReference}).success,true);
+  const retryJson=JSON.stringify({...JSON.parse(callbackJson),customerReference:retryReference});
+  assert.equal(script.request("enqueue_easykash_relay",{customerReference:retryReference,callbackJson:retryJson,gatewayReference:"TW-REF"}).data.queued,true);
+  const first=script.request("claim_easykash_relay",{customerReference:retryReference}).data.job;
+  assert.equal(first.customerReference,retryReference);
+  assert.equal(script.request("claim_easykash_relay",{customerReference:retryReference}).data.job,null);
+  assert.equal(script.request("complete_easykash_relay",{customerReference:retryReference,leaseId:"wrong",delivered:true}).success,false);
+  assert.equal(script.request("complete_easykash_relay",{customerReference:retryReference,leaseId:first.leaseId,delivered:false}).success,true);
   script.advanceTime(60_001);
   const retry=script.request("claim_easykash_relay",{}).data.job;
-  assert.equal(retry.customerReference,reference);
-  assert.equal(script.request("complete_easykash_relay",{customerReference:reference,leaseId:retry.leaseId,delivered:true}).success,true);
+  assert.equal(retry.customerReference,retryReference);
+  assert.equal(script.request("complete_easykash_relay",{customerReference:retryReference,leaseId:retry.leaseId,delivered:true}).success,true);
   assert.equal(script.request("claim_easykash_relay",{}).data.job,null);
-  assert.equal(script.sheets.get("EasyKash Relay").rows.length,2);
+  assert.equal(script.sheets.get("EasyKash Relay").rows.length,3);
+});
+
+test("signed outcome changes retain audit evidence and require review instead of automatic fulfillment", async () => {
+  const script=createPaymentScriptHarness(),reference=crypto.randomUUID();
+  script.setupRelay();
+  assert.equal(script.protections.filter(item=>item.restricted).length,2,'both relay sheets are protected');
+  const registration={customerReference:reference,kind:"shipping",amountEgp:150,emailHash:"a".repeat(64),nonce:crypto.randomUUID()};
+  assert.equal(script.request("register_easykash_relay",registration).success,true);
+  const send=(status,gatewayReference="TW-SHIPPING")=>script.request("enqueue_easykash_relay",{
+    customerReference:reference,gatewayReference,
+    callbackJson:JSON.stringify({customerReference:reference,easykashRef:gatewayReference,Amount:"150",status}),
+  });
+  assert.equal(send("NEW").data.observedPending,true);
+  assert.equal(script.request("claim_easykash_relay",{}).data.job,null);
+  assert.equal(send("FAILED").data.queued,true);
+  const failedJob=script.request("claim_easykash_relay",{}).data.job;
+  assert.equal(failedJob.customerReference,reference);
+  assert.equal(script.request("complete_easykash_relay",{customerReference:reference,leaseId:failedJob.leaseId,delivered:true}).success,true);
+  assert.equal(send("PAID").data.reviewRequired,true,'late paid outcome is explicitly held for inquiry and owner review');
+  assert.equal(script.request("claim_easykash_relay",{}).data.job,null,'conflict stops automatic delivery');
+  assert.equal(send("PAID").data.reviewRequired,true,'review state cannot be bypassed by another callback');
+  const events=script.sheets.get("EasyKash Relay Events").rows;
+  assert.deepEqual(events.slice(1).map(row=>row[3]),["NEW","FAILED","PAID","PAID"]);
+  assert.deepEqual(events.slice(1).map(row=>row[6]),["observed_pending","queued","review_required","review_required"]);
+  assert.equal(script.sheets.get("EasyKash Relay").rows[1][5],"review_required");
+
+  const secret="merchant-secret-at-least-16",payload={ProductCode:"TW-PRODUCT",Amount:"150",ProductType:"DirectPay",
+    PaymentMethod:"Card",status:"PAID",easykashRef:"TW-SHIPPING",customerReference:reference};
+  let deliveries=0;
+  const result=await handleSharedCallback(easyKashCallbackRequest(payload,secret),{
+    legacy:async()=>{throw new Error("cross_site_fulfillment");},merchantSecret:secret,deliverySecret:"d".repeat(48),
+    store:{find:async()=>true,enqueue:async()=>({queued:false,duplicate:false,reviewRequired:true,observedPending:false}),
+      claim:async()=>{deliveries++;return null;}},
+  });
+  assert.equal(result.status,200);assert.equal((await result.json()).reviewRequired,true);assert.equal(deliveries,0);
 });
 
 test("shared callback durably queues during TAWWARHA outage and a signed retry delivers once", async () => {
@@ -3807,7 +3853,7 @@ test("shared callback durably queues during TAWWARHA outage and a signed retry d
   const state={raw:null,leased:false,delivered:false,completions:[]};
   const store={
     find:async id=>id===reference,
-    enqueue:async (_id,raw)=>{state.raw=raw;},
+    enqueue:async (_id,raw)=>{state.raw=raw;return {queued:true,duplicate:false,reviewRequired:false,observedPending:false};},
     claim:async()=>state.raw&&!state.leased&&!state.delivered?(state.leased=true,{customerReference:reference,callbackJson:state.raw,leaseId:crypto.randomUUID()}):null,
     complete:async (_id,_lease,delivered)=>{state.leased=false;state.delivered=delivered;state.completions.push(delivered);},
   };
