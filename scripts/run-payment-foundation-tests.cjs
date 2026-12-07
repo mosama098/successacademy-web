@@ -71,7 +71,7 @@ const { createPayTabsCallbackHandler } = require(path.join(root, "src/features/p
 const { EasyKashProvider } = require(path.join(root, "src/features/payments/server/easykash-provider.ts"));
 const { createEasyKashInitiateHandler } = require(path.join(root, "src/features/payments/server/easykash-initiate-handler.ts"));
 const { createEasyKashCallbackHandler } = require(path.join(root, "src/features/payments/server/easykash-callback-handler.ts"));
-const { handleSharedCallback, handleRelayRegistration, drainRelayOnce, handleRelayDrain, signRelayMessage } =
+const { handlePausedSharedCallback, handleSharedCallback, handleRelayRegistration, drainRelayOnce, handleRelayDrain, signRelayMessage } =
   require(path.join(root, "src/features/payments/server/shared-easykash-relay.ts"));
 const { createConfiguredEasyKashProvider } = require(path.join(root, "src/features/payments/server/easykash-factory.ts"));
 const { buildMetaPurchaseEvent, metaPurchaseEventId } = require(path.join(root, "src/features/payments/server/meta-purchase.ts"));
@@ -528,6 +528,31 @@ test("notification v1 payload is minimal, locale-aware and excludes private/inte
   assert.equal(preference.booking.paymentVerification, "Not Required");
   assert.equal(preference.booking.paymentContext.kind, "payment_preference");
   assert.equal(preference.booking.paymentContext.proofReceived, false);
+});
+
+test("all three event payloads satisfy the exported n8n workflow's v1 field contract", async () => {
+  const card=await payTabsOrderFixture(),installments=await easyKashOrderFixture();
+  const events=[
+    buildBookingCreatedEvent(card.order,enrollment),
+    buildProviderPaymentEvent({...card.order,payment:{...card.order.payment,provider:"paytabs"}},card.customerRecord,"payment.approved"),
+    buildProviderPaymentEvent({...installments.order,payment:{...installments.order.payment,provider:"easykash"}},
+      installments.customerRecord,"payment.rejected"),
+  ];
+  assert.deepEqual(events.map(event=>event.eventType),["booking.created","payment.approved","payment.rejected"]);
+  for(const event of events){
+    assert.equal(event.version,1);
+    assert.equal(event.eventId,`notification:${event.eventType}:${event.booking.bookingId}`);
+    for(const key of ["reference","locale","package","startLevel","targetLevel","hours","sessions","attendanceType",
+      "originalPriceEgp","discountAmountEgp","finalPriceEgp","paymentMethod","paymentStatus","paymentVerification"])
+      assert.notEqual(event.booking[key],undefined,`${event.eventType}: missing n8n booking.${key}`);
+    for(const key of ["fullName","phone","whatsapp","email"])
+      assert.equal(typeof event.customer[key],"string",`${event.eventType}: missing n8n customer.${key}`);
+    // The exported workflow creates these aliases before Telegram and Brevo templates run.
+    const normalized={...event,booking:{...event.booking,originalPrice:event.booking.originalPriceEgp,
+      discountAmount:event.booking.discountAmountEgp,finalPrice:event.booking.finalPriceEgp}};
+    for(const key of ["originalPrice","discountAmount","finalPrice"])
+      assert.equal(typeof normalized.booking[key],"number");
+  }
 });
 
 test("notification configuration is server-only and application code contains no provider credentials", () => {
@@ -3769,6 +3794,37 @@ test("shared callback leaves historical Success Academy references on the existi
   const unknown=easyKashCallbackRequest({...payload,customerReference:crypto.randomUUID()},secret);
   assert.equal((await handleSharedCallback(unknown,{legacy,store,merchantSecret:secret,deliverySecret:"d".repeat(48)})).status,200);
   assert.equal(lookups,1,'a signed UUID with no exact registry entry stays on the legacy handler');
+});
+
+test("routing pause keeps signed TAWWARHA UUID callbacks retryable without changing historical payments", async () => {
+  const secret="merchant-secret-at-least-16",reference=crypto.randomUUID();
+  const payload={ProductCode:"PRODUCT",Amount:"100",ProductType:"DirectPay",PaymentMethod:"Card",status:"PAID",
+    easykashRef:"GATEWAY-REF",customerReference:reference};
+  let legacyCalls=0;
+  const legacy=async()=>{legacyCalls++;return Response.json({ok:true,legacy:true});};
+  const paused=await handlePausedSharedCallback(easyKashCallbackRequest(payload,secret),legacy,secret);
+  assert.equal(paused.status,503);assert.equal((await paused.json()).error,"relay_paused");
+  const historical=await handlePausedSharedCallback(easyKashCallbackRequest({...payload,customerReference:`${reference}-${"a".repeat(16)}`},secret),legacy,secret);
+  assert.equal(historical.status,200);assert.equal((await historical.json()).legacy,true);
+  const invalid=await handlePausedSharedCallback(easyKashCallbackRequest(payload,secret,"0".repeat(128)),legacy,secret);
+  assert.equal(invalid.status,200,'invalid signatures retain the original handler behavior');
+  assert.equal(legacyCalls,2);
+});
+
+test("relay sheet lookup outage keeps historical payments on legacy and retries UUID callbacks", async () => {
+  const secret="merchant-secret-at-least-16",reference=crypto.randomUUID();
+  const payload={ProductCode:"PRODUCT",Amount:"100",ProductType:"DirectPay",PaymentMethod:"Card",status:"PAID",
+    easykashRef:"GATEWAY-REF",customerReference:reference};
+  let legacyCalls=0,enqueueCalls=0;
+  const store={find:async()=>{throw new Error("sheet_unavailable");},enqueue:async()=>{enqueueCalls++;}};
+  const legacy=async()=>{legacyCalls++;return Response.json({ok:true,legacy:true});};
+  const historical=await handleSharedCallback(easyKashCallbackRequest({...payload,customerReference:`${reference}-${"a".repeat(16)}`},secret),
+    {merchantSecret:secret,deliverySecret:"d".repeat(48),store,legacy});
+  assert.equal(historical.status,200);assert.equal((await historical.json()).legacy,true);
+  const uuid=await handleSharedCallback(easyKashCallbackRequest(payload,secret),
+    {merchantSecret:secret,deliverySecret:"d".repeat(48),store,legacy});
+  assert.equal(uuid.status,503);assert.equal((await uuid.json()).error,"relay_storage_unavailable");
+  assert.equal(legacyCalls,1);assert.equal(enqueueCalls,0);
 });
 
 test("Apps Script registers exact TAWWARHA references, persists callbacks and retries leases", () => {

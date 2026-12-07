@@ -57,6 +57,16 @@ function replayLegacy(request: Request, rawBody: string, legacy: (request: Reque
   return legacy(new Request(request.url,{method:"POST",headers:request.headers,body:rawBody}));
 }
 
+export async function handlePausedSharedCallback(request: Request, legacy: (request: Request)=>Promise<Response>,
+  merchantSecret: string) {
+  const rawBody=await request.text();
+  const verified=verifyGatewayCallback(rawBody,merchantSecret);
+  // A signed bare UUID cannot be a historical Success Academy EasyKash attempt.
+  // Keep it retryable if routing is paused while TAWWARHA links remain pending.
+  if (verified && UUID.test(verified.reference)) return json({ok:false,error:"relay_paused"},503);
+  return replayLegacy(request,rawBody,legacy);
+}
+
 export async function handleSharedCallback(request: Request, options: {
   legacy: (request: Request)=>Promise<Response>; store: RelayStore; merchantSecret: string;
   deliverySecret: string; fetchImpl?: typeof fetch;
