@@ -1,0 +1,25 @@
+name: Shared EasyKash PR checks
+
+on:
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  payment-regression:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Run payment regression tests
+        run: node scripts/run-payment-foundation-tests.cjs
+      - name: Type-check
+        run: npx tsc --noEmit --incremental false
+      - name: Build application
+        run: npm run build
