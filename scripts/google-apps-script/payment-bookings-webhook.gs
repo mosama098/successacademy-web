@@ -1122,18 +1122,19 @@ function findEasyKashRelay_(payload, trace) {
   return { success: true, data: { registered: Boolean(relayRow_(paymentSheet_("EasyKash Relay", trace), reference)) } };
 }
 
-// Exact merchant-approved buyer charge. This is not part of the TAWWARHA order total.
-// Keep this figure aligned with TAWWARHA's EASYKASH_BUYER_FEE_FIXED_EGP.
-// Changing this source does not update the live Apps Script deployment.
-const EASYKASH_RELAY_BUYER_FEE_FIXED_EGP = 1;
+// EasyKash charges payment-method-dependent fees to the buyer.
+// Registered Amount_EGP is the merchant's net order total. The signed gateway
+// amount is the buyer's gross amount and may include a variable surcharge.
+// Treat a payment as eligible only when the gross is a valid EGP amount
+// covering the original order total. Preserve the exact gateway gross in
+// append-only events; the receiver independently verifies PAID and the order.
 function easyKashRelayAmountMatches_(received, orderAmount) {
-  const a = Number(received), b = Number(orderAmount);
-  if (!Number.isFinite(a) || !Number.isFinite(b) || b <= 0 ||
-      Math.abs(a * 100 - Math.round(a * 100)) > 0.000001 ||
-      Math.abs(b * 100 - Math.round(b * 100)) > 0.000001) return false;
-  const receivedMinor = Math.round(a * 100), orderMinor = Math.round(b * 100);
-  return receivedMinor === orderMinor ||
-    receivedMinor === orderMinor + EASYKASH_RELAY_BUYER_FEE_FIXED_EGP * 100;
+  const a=Number(received), b=Number(orderAmount);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b<=0 ||
+      !Number.isSafeInteger(Math.round(a*100)) || !Number.isSafeInteger(Math.round(b*100)) ||
+      Math.abs(a*100-Math.round(a*100))>0.000001 ||
+      Math.abs(b*100-Math.round(b*100))>0.000001) return false;
+  return Math.round(a*100)>=Math.round(b*100);
 }
 
 function enqueueEasyKashRelay_(payload, trace) {
