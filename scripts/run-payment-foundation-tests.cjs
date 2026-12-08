@@ -3947,6 +3947,18 @@ test("relay registration and drain require independent authentication and reject
   assert.equal((await handleRelayDrain(new Request("https://academy.example/",{method:"POST",headers:{"X-Success-Academy-Relay-Drain-Secret":drainSecret}}),store,deliverySecret,drainSecret)).status,200);
 });
 
+test("EasyKash relay accepts method-dependent buyer surcharge without lowering merchant net", async () => {
+  const source=fs.readFileSync(path.join(root,"scripts/google-apps-script/payment-bookings-webhook.gs"),"utf8");
+  const start=source.indexOf("function easyKashRelayAmountMatches_(");
+  const end=source.indexOf("function enqueueEasyKashRelay_(",start);
+  assert(start>=0 && end>start);
+  const matches=vm.runInNewContext(source.slice(start,end)+"\neasyKashRelayAmountMatches_;");
+  for (const gross of [30,31,31.25,33,35.75,47.5,90]) assert.equal(matches(gross,30),true);
+  for (const invalid of [29.99,0,-1,NaN,Infinity,"abc",null]) assert.equal(matches(invalid,30),false);
+  assert.equal(matches(151,150),true);
+  assert.equal(matches(149.99,150),false);
+});
+
 (async () => {
   let passed = 0;
   for (const { name, run } of tests) {
