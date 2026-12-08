@@ -1122,6 +1122,20 @@ function findEasyKashRelay_(payload, trace) {
   return { success: true, data: { registered: Boolean(relayRow_(paymentSheet_("EasyKash Relay", trace), reference)) } };
 }
 
+// Exact merchant-approved buyer charge. This is not part of the TAWWARHA order total.
+// Keep this figure aligned with TAWWARHA's EASYKASH_BUYER_FEE_FIXED_EGP.
+// Changing this source does not update the live Apps Script deployment.
+const EASYKASH_RELAY_BUYER_FEE_FIXED_EGP = 1;
+function easyKashRelayAmountMatches_(received, orderAmount) {
+  const a = Number(received), b = Number(orderAmount);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b <= 0 ||
+      Math.abs(a * 100 - Math.round(a * 100)) > 0.000001 ||
+      Math.abs(b * 100 - Math.round(b * 100)) > 0.000001) return false;
+  const receivedMinor = Math.round(a * 100), orderMinor = Math.round(b * 100);
+  return receivedMinor === orderMinor ||
+    receivedMinor === orderMinor + EASYKASH_RELAY_BUYER_FEE_FIXED_EGP * 100;
+}
+
 function enqueueEasyKashRelay_(payload, trace) {
   const reference = relayReference_(payload && payload.customerReference);
   const callbackJson = String(payload && payload.callbackJson || "");
@@ -1147,8 +1161,8 @@ function enqueueEasyKashRelay_(payload, trace) {
         ["ProductCode", "ProductType", "PaymentMethod"].every(function (field) {
           return String(first[field]) === String(callback[field]);
         }) &&
-        amount === Number(row.Amount_EGP) ? "duplicate" : "review_required";
-    } else if (amount !== Number(row.Amount_EGP) || ["PAID", "FAILED", "NEW", "PENDING", "PROCESSING", "DELIVERED"].indexOf(status) < 0) {
+        easyKashRelayAmountMatches_(amount, row.Amount_EGP) ? "duplicate" : "review_required";
+    } else if (!easyKashRelayAmountMatches_(amount, row.Amount_EGP) || ["PAID", "FAILED", "NEW", "PENDING", "PROCESSING", "DELIVERED"].indexOf(status) < 0) {
       disposition = "review_required";
     } else if (["PAID", "FAILED"].indexOf(status) >= 0) {
       disposition = "queued";
