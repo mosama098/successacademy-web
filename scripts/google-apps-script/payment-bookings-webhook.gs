@@ -62,6 +62,9 @@ function doPost(event) {
       case "enqueue_easykash_relay": return paymentDiagnosticReply_(enqueueEasyKashRelay_(request.payload, trace), trace);
       case "claim_easykash_relay": return paymentDiagnosticReply_(claimEasyKashRelay_(request.payload, trace), trace);
       case "complete_easykash_relay": return paymentDiagnosticReply_(completeEasyKashRelay_(request.payload, trace), trace);
+      case "get_easykash_relay_review": return paymentDiagnosticReply_(getEasyKashRelayReview_(request.payload, trace), trace);
+      case "requeue_easykash_relay_review": return paymentDiagnosticReply_(requeueEasyKashRelayReview_(request.payload, trace), trace);
+      case "summarize_easykash_relay": return paymentDiagnosticReply_(summarizeEasyKashRelay_(trace), trace);
       case "get_promo": return paymentDiagnosticReply_(getPromo_(request.payload, trace), trace);
       case "upload_payment_proof": return paymentDiagnosticReply_(uploadPaymentProof_(request.payload), trace);
       default: return paymentDiagnosticReply_({ success: false, error: "unsupported_action" }, trace);
@@ -1122,19 +1125,93 @@ function findEasyKashRelay_(payload, trace) {
   return { success: true, data: { registered: Boolean(relayRow_(paymentSheet_("EasyKash Relay", trace), reference)) } };
 }
 
-// EasyKash charges payment-method-dependent fees to the buyer.
-// Registered Amount_EGP is the merchant's net order total. The signed gateway
-// amount is the buyer's gross amount and may include a variable surcharge.
-// Treat a payment as eligible only when the gross is a valid EGP amount
-// covering the original order total. Preserve the exact gateway gross in
-// append-only events; the receiver independently verifies PAID and the order.
+// The registered amount is the original commercial order value. EasyKash
+// documents callback Amount as the amount paid. Preserve that amount as
+// evidence; its difference from the order value is not a known fee breakdown.
 function easyKashRelayAmountMatches_(received, orderAmount) {
-  const a=Number(received), b=Number(orderAmount);
-  if (!Number.isFinite(a) || !Number.isFinite(b) || b<=0 ||
-      !Number.isSafeInteger(Math.round(a*100)) || !Number.isSafeInteger(Math.round(b*100)) ||
-      Math.abs(a*100-Math.round(a*100))>0.000001 ||
-      Math.abs(b*100-Math.round(b*100))>0.000001) return false;
-  return Math.round(a*100)>=Math.round(b*100);
+  const minor = function (value) {
+    const raw = typeof value === "number" || typeof value === "string" ? String(value).trim() : "";
+    if (!/^\d{1,7}(?:\.\d{1,2})?$/.test(raw)) return null;
+    const parts = raw.split(".");
+    const result = Number(parts[0]) * 100 + Number((parts[1] || "").padEnd(2, "0"));
+    return Number.isSafeInteger(result) ? result : null;
+  };
+  const paid = minor(received), due = minor(orderAmount);
+  return paid !== null && due !== null && due > 0 && paid >= due;
+}
+
+function getEasyKashRelayReview_(payload, trace) {
+  const reference = relayReference_(payload && payload.customerReference);
+  const row = relayRow_(paymentSheet_("EasyKash Relay", trace), reference);
+  if (!row) throw new Error("relay_reference_unknown");
+  const eventsSheet = paymentSheet_("EasyKash Relay Events", trace);
+  const count = Math.max(0, eventsSheet.getLastRow() - 1);
+  if (count > 10000) throw new Error("relay_review_too_large");
+  const values = count ? eventsSheet.getRange(2, 1, count, PAYMENT_HEADERS["EasyKash Relay Events"].length).getValues() : [];
+  const candidates = values.filter(function (event) { return event[1] === reference && event[3] === "PAID"; })
+    .slice(-20).map(function (event) { return { eventId: String(event[0]), callbackJson: String(event[5]) }; });
+  return { success: true, data: { status: String(row.value.Status), kind: String(row.value.Kind),
+    amountEgp: Number(row.value.Amount_EGP), emailHash: String(row.value.Email_Hash), candidates: candidates } };
+}
+
+function requeueEasyKashRelayReview_(payload, trace) {
+  const reference = relayReference_(payload && payload.customerReference);
+  const eventId = String(payload && payload.eventId || "");
+  const gatewayReference = String(payload && payload.gatewayReference || "");
+  if (!/^[0-9a-f-]{36}$/i.test(eventId) || !gatewayReference || gatewayReference.length > 256)
+    throw new Error("invalid_relay_recovery");
+  return withPaymentLock_(function () {
+    const sheet = paymentSheet_("EasyKash Relay", trace), existing = relayRow_(sheet, reference);
+    if (!existing) throw new Error("relay_reference_unknown");
+    const row = existing.value;
+    if (row.Status === "delivered") return { success: true, data: { recovered: false, alreadyDelivered: true } };
+    if (row.Status !== "review_required") throw new Error("relay_review_state_changed");
+    const eventsSheet = paymentSheet_("EasyKash Relay Events", trace);
+    const count = Math.max(0, eventsSheet.getLastRow() - 1);
+    if (count > 10000) throw new Error("relay_review_too_large");
+    const values = count ? eventsSheet.getRange(2, 1, count, PAYMENT_HEADERS["EasyKash Relay Events"].length).getValues() : [];
+    const event = values.find(function (item) { return item[0] === eventId && item[1] === reference &&
+      item[2] === gatewayReference && item[3] === "PAID"; });
+    if (!event) throw new Error("relay_recovery_event_missing");
+    const callback = JSON.parse(String(event[5]));
+    if (callback.customerReference !== reference || String(callback.easykashRef) !== gatewayReference ||
+        String(callback.status).toUpperCase() !== "PAID" || !easyKashRelayAmountMatches_(callback.Amount, row.Amount_EGP))
+      throw new Error("invalid_relay_recovery");
+    const now = new Date().toISOString();
+    appendRow_(eventsSheet, "EasyKash Relay Events", { Event_ID: Utilities.getUuid(),
+      Customer_Reference: reference, Gateway_Reference: gatewayReference, Status: "PAID",
+      Amount_EGP: Number(callback.Amount), Callback_JSON: String(event[5]),
+      Disposition: "recovery_queued", Created_At: now });
+    SpreadsheetApp.flush();
+    row.Status = "pending"; row.Gateway_Reference = gatewayReference; row.Callback_JSON = String(event[5]);
+    row.Next_Attempt_At = now; row.Lease_ID = ""; row.Lease_Until = ""; row.Updated_At = now;
+    writeRelayRow_(sheet, existing.number, row);
+    return { success: true, data: { recovered: true, alreadyDelivered: false } };
+  }, trace);
+}
+
+function summarizeEasyKashRelay_(trace) {
+  const sheet = paymentSheet_("EasyKash Relay", trace), count = Math.max(0, sheet.getLastRow() - 1);
+  if (count > 10000) throw new Error("relay_summary_too_large");
+  const values = count ? sheet.getRange(2, 1, count, PAYMENT_HEADERS["EasyKash Relay"].length).getValues() : [];
+  const summary = { registered: 0, pending: 0, processing: 0, delivered: 0, reviewRequired: 0,
+    expiredLeases: 0, repeatedFailures: 0, reviewReferences: [] };
+  const now = Date.now();
+  values.forEach(function (row) {
+    const status = String(row[5]);
+    if (status === "registered") summary.registered += 1;
+    else if (status === "pending") summary.pending += 1;
+    else if (status === "processing") {
+      summary.processing += 1;
+      if (Date.parse(String(row[11])) <= now) summary.expiredLeases += 1;
+    } else if (status === "delivered") summary.delivered += 1;
+    else if (status === "review_required") {
+      summary.reviewRequired += 1;
+      if (summary.reviewReferences.length < 20) summary.reviewReferences.push(String(row[0]));
+    }
+    if (status === "pending" && Number(row[8]) >= 3) summary.repeatedFailures += 1;
+  });
+  return { success: true, data: summary };
 }
 
 function enqueueEasyKashRelay_(payload, trace) {

@@ -71,7 +71,7 @@ const { createPayTabsCallbackHandler } = require(path.join(root, "src/features/p
 const { EasyKashProvider } = require(path.join(root, "src/features/payments/server/easykash-provider.ts"));
 const { createEasyKashInitiateHandler } = require(path.join(root, "src/features/payments/server/easykash-initiate-handler.ts"));
 const { createEasyKashCallbackHandler } = require(path.join(root, "src/features/payments/server/easykash-callback-handler.ts"));
-const { handlePausedSharedCallback, handleSharedCallback, handleRelayRegistration, drainRelayOnce, handleRelayDrain, signRelayMessage } =
+const { handlePausedSharedCallback, handleSharedCallback, handleRelayRegistration, drainRelayOnce, handleRelayDrain, handleRelayRecovery, handleRelayStatus, signRelayMessage } =
   require(path.join(root, "src/features/payments/server/shared-easykash-relay.ts"));
 const { createConfiguredEasyKashProvider } = require(path.join(root, "src/features/payments/server/easykash-factory.ts"));
 const { buildMetaPurchaseEvent, metaPurchaseEventId } = require(path.join(root, "src/features/payments/server/meta-purchase.ts"));
@@ -3902,6 +3902,71 @@ test("signed outcome changes retain audit evidence and require review instead of
   assert.equal(result.status,200);assert.equal((await result.json()).reviewRequired,true);assert.equal(deliveries,0);
 });
 
+test("review recovery uses a stored signed PAID event, fresh inquiry and one durable delivery", async () => {
+  const script=createPaymentScriptHarness(),reference=crypto.randomUUID(),merchantSecret="merchant-secret-at-least-16";
+  const recoverySecret="r".repeat(48),deliverySecret="d".repeat(48),email="buyer@example.test";
+  const registration={customerReference:reference,kind:"course",amountEgp:30,
+    emailHash:crypto.createHash("sha256").update(email).digest("hex"),nonce:crypto.randomUUID()};
+  assert.equal(script.request("register_easykash_relay",registration).success,true);
+  const callback=(amount)=>{
+    const value={ProductCode:"TW-PRODUCT",Amount:amount,ProductType:"DirectPay",PaymentMethod:"Card",
+      status:"PAID",easykashRef:"TW-PAID",customerReference:reference,BuyerEmail:email};
+    value.signatureHash=crypto.createHmac("sha512",merchantSecret).update(
+      ["ProductCode","Amount","ProductType","PaymentMethod","status","easykashRef","customerReference"]
+        .map(key=>String(value[key])).join("")).digest("hex");
+    return JSON.stringify(value);
+  };
+  assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,
+    callbackJson:callback("29"),gatewayReference:"TW-PAID"}).data.reviewRequired,true);
+  assert.equal(script.request("enqueue_easykash_relay",{customerReference:reference,
+    callbackJson:callback("31"),gatewayReference:"TW-PAID"}).data.reviewRequired,true);
+  const before=script.sheets.get("EasyKash Relay Events").rows.length;
+  const store={
+    getReview:async id=>script.request("get_easykash_relay_review",{customerReference:id}).data,
+    requeueReview:async(id,eventId,gatewayReference)=>script.request("requeue_easykash_relay_review",
+      {customerReference:id,eventId,gatewayReference}).data.recovered,
+    claim:async id=>script.request("claim_easykash_relay",{customerReference:id}).data.job,
+    complete:async(id,leaseId,delivered)=>{
+      assert.equal(script.request("complete_easykash_relay",{customerReference:id,leaseId,delivered}).success,true);
+    },
+    summary:async()=>script.request("summarize_easykash_relay",{}).data,
+  };
+  let inquiryAmount="31",inquiryEmail=email,deliveries=0,failedDelivery=false;
+  const fetchImpl=async(url)=>{
+    if(String(url).includes("/cash-api/inquire"))return Response.json({status:"PAID",Amount:inquiryAmount,
+      BuyerEmail:inquiryEmail,easykashRef:"TW-PAID",customerReference:reference,ProductCode:"TW-PRODUCT"});
+    deliveries++;
+    return Response.json({received:!failedDelivery},{status:failedDelivery?503:200});
+  };
+  const request=(secret=recoverySecret)=>new Request("https://eg.successacademy.training/api/payments/easykash/relay/recover",{
+    method:"POST",headers:{"x-success-academy-relay-recovery-secret":secret,"Content-Type":"application/json"},
+    body:JSON.stringify({customerReference:reference})});
+  const options={recoverySecret,merchantSecret,apiKey:"gateway-api-key-at-least-16",deliverySecret,fetchImpl};
+  assert.equal((await handleRelayStatus(request("wrong"),store,recoverySecret)).status,401);
+  const initialStatus=await handleRelayStatus(request(),store,recoverySecret);
+  assert.equal(initialStatus.status,200);
+  assert.equal((await initialStatus.json()).summary.reviewRequired,1);
+  assert.equal((await handleRelayRecovery(request("wrong"),store,options)).status,401);
+  inquiryAmount="30";
+  assert.equal((await handleRelayRecovery(request(),store,options)).status,409,'signed amount must match inquiry');
+  inquiryAmount="31";inquiryEmail="wrong@example.test";
+  assert.equal((await handleRelayRecovery(request(),store,options)).status,409,'buyer identity must match registration');
+  inquiryEmail=email;failedDelivery=true;
+  const queued=await handleRelayRecovery(request(),store,options);
+  assert.equal(queued.status,202,'delivery outage retains queued event');
+  assert.equal(script.sheets.get("EasyKash Relay Events").rows.length,before+1);
+  assert.equal(script.sheets.get("EasyKash Relay Events").rows.at(-1)[6],"recovery_queued");
+  assert.equal(script.sheets.get("EasyKash Relay").rows[1][5],"pending");
+  script.advanceTime(60_001);failedDelivery=false;
+  const retry=await drainRelayOnce(store,deliverySecret,fetchImpl,reference);
+  assert.equal(retry,true);
+  assert.equal(script.sheets.get("EasyKash Relay").rows[1][5],"delivered");
+  assert.equal((await (await handleRelayStatus(request(),store,recoverySecret)).json()).summary.reviewRequired,0);
+  assert.equal(deliveries,2);
+  assert.equal((await handleRelayRecovery(request(),store,options)).status,200,'repeat is idempotent');
+  assert.equal(deliveries,2);
+});
+
 test("shared callback durably queues during TAWWARHA outage and a signed retry delivers once", async () => {
   const secret="merchant-secret-at-least-16",deliverySecret="d".repeat(48),reference=crypto.randomUUID();
   const payload={ProductCode:"TW-PRODUCT",Amount:"150",ProductType:"DirectPay",PaymentMethod:"Card",status:"PAID",
@@ -3947,7 +4012,7 @@ test("relay registration and drain require independent authentication and reject
   assert.equal((await handleRelayDrain(new Request("https://academy.example/",{method:"POST",headers:{"X-Success-Academy-Relay-Drain-Secret":drainSecret}}),store,deliverySecret,drainSecret)).status,200);
 });
 
-test("EasyKash relay accepts method-dependent buyer surcharge without lowering merchant net", async () => {
+test("EasyKash relay accepts a higher amount paid without changing the commercial order value", async () => {
   const source=fs.readFileSync(path.join(root,"scripts/google-apps-script/payment-bookings-webhook.gs"),"utf8");
   const start=source.indexOf("function easyKashRelayAmountMatches_(");
   const end=source.indexOf("function enqueueEasyKashRelay_(",start);
